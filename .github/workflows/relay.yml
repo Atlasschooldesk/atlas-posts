@@ -1,0 +1,117 @@
+# Brian (ATLAS's social agent) books posts on Buffer through this run. It lives in this public
+# repository because GitHub runs public repositories for free (the private one ran out of minutes,
+# Dec 16, 2026). Run logs here are public: the script prints one RESULT line, with any email
+# address hidden, and never the key.
+#   {"action": "buffer", "query": "{ ... }", "variables": {...}}               read only
+#   {"action": "buffer_post", "input": {...}, "input_type": "...", "returns": "..."}  one new post
+#   {"action": "buffer_unbook", "id": "<Buffer post id>"}                      take down a post that hasn't gone out
+#   {"action": "check_url", "url": "https://atlasschooldesk.github.io/atlas-posts/pub/<name>"}  is a file out?
+name: Relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: 'What to ask, as JSON'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay
+  cancel-in-progress: false
+
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask
+        env:
+          BUFFER_KEY: ${{ secrets.BUFFER_KEY }}
+          REQ: ${{ inputs.request }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.request
+
+          def done(o):
+              t = json.dumps(o)
+              # an email address never goes into a public log
+              t = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '(hidden)', t)
+              if len(t) > 60000:
+                  t = json.dumps({'ok': o.get('ok'), 'status': o.get('status'), 'truncated': True, 'text': t[:50000]})
+              print('RESULT ' + t)
+              sys.exit(0)
+
+          try:
+              req = json.loads(os.environ['REQ'])
+          except Exception as e:
+              done({'ok': False, 'error': 'The request is not JSON: ' + str(e)})
+          action = req.get('action')
+
+          if action == 'check_url':
+              url = str(req.get('url') or '')
+              if not url.startswith('https://atlasschooldesk.github.io/atlas-posts/'):
+                  done({'ok': False, 'error': 'Only files of this repository can be checked.'})
+              r = urllib.request.Request(url, method='HEAD', headers={'User-Agent': 'atlas-relay/1'})
+              try:
+                  with urllib.request.urlopen(r, timeout=30) as res:
+                      done({'ok': res.status == 200, 'status': res.status, 'type': res.headers.get('Content-Type'),
+                            'bytes': res.headers.get('Content-Length')})
+              except urllib.error.HTTPError as e:
+                  done({'ok': False, 'status': e.code})
+              except Exception as e:
+                  done({'ok': False, 'error': str(e)[:300]})
+
+          if action not in ('buffer', 'buffer_post', 'buffer_unbook'):
+              done({'ok': False, 'error': 'Unknown action. This relay does buffer, buffer_post, buffer_unbook and check_url.'})
+          bk = os.environ.get('BUFFER_KEY', '').strip()
+          if not bk:
+              done({'ok': False, 'error': 'The BUFFER_KEY secret is not set in this repository yet.'})
+
+          def buf(q, variables):
+              r = urllib.request.Request('https://api.buffer.com', data=json.dumps({'query': q, 'variables': variables}).encode(),
+                                         headers={'Authorization': 'Bearer ' + bk, 'Content-Type': 'application/json', 'User-Agent': 'atlas-relay/1'})
+              try:
+                  with urllib.request.urlopen(r, timeout=90) as res:
+                      return res.status, json.loads(res.read().decode())
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode()
+                  try:
+                      return e.code, json.loads(body)
+                  except Exception:
+                      return e.code, {'raw': body[:3000]}
+              except Exception as e:
+                  done({'ok': False, 'error': 'Buffer did not answer: ' + str(e)[:300]})
+
+          if action == 'buffer_unbook':
+              # only a post that is still waiting: one that went out stays
+              pid = str(req.get('id') or '')
+              if not re.fullmatch(r'[0-9a-f]{24}', pid):
+                  done({'ok': False, 'error': 'buffer_unbook needs the Buffer post id (24 hex characters).'})
+              st, got = buf('query One($id: PostId!) { post(input: {id: $id}) { id status dueAt text } }', {'id': pid})
+              post = ((got or {}).get('data') or {}).get('post') or {}
+              if post.get('status') not in ('scheduled', 'draft', 'needs_approval', 'error'):
+                  done({'ok': False, 'error': 'Only a post that has not gone out can be taken down. This one is: ' + str(post.get('status') or got)[:300]})
+              st, got = buf('mutation Unbook($input: DeletePostInput!) { deletePost(input: $input) { __typename ... on DeletePostSuccess { id } ... on VoidMutationError { message } } }', {'input': {'id': pid}})
+              res = ((got or {}).get('data') or {}).get('deletePost') or {}
+              done({'ok': res.get('__typename') == 'DeletePostSuccess', 'status': st, 'was': post, 'buffer': got})
+
+          if action == 'buffer':
+              q = str(req.get('query') or '')
+              if re.search(r'\b(mutation|subscription)\b', q):
+                  done({'ok': False, 'error': 'Reading only here. A new post goes through {"action": "buffer_post"}.'})
+              variables = req.get('variables') or {}
+          else:
+              itype, ret = str(req.get('input_type') or 'CreatePostInput'), str(req.get('returns') or '__typename')
+              depth, low = 0, 0
+              for ch in ret:
+                  depth += (ch == '{') - (ch == '}'); low = min(low, depth)
+              if not re.fullmatch(r'\w+', itype) or depth or low < 0 or re.search(r'[()$]', ret):
+                  done({'ok': False, 'error': 'input_type must be one word, and returns a plain selection with balanced braces.'})
+              q = 'mutation AtlasPost($input: ' + itype + '!) { createPost(input: $input) { ' + ret + ' } }'
+              variables = {'input': req.get('input') or {}}
+          status, data = buf(q, variables)
+          done({'ok': 200 <= status < 300 and not (isinstance(data, dict) and data.get('errors')), 'status': status, 'buffer': data})
+          PY
