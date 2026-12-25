@@ -7,6 +7,11 @@
 #   {"action": "buffer_unbook", "id": "<Buffer post id>"}                      take down a post that hasn't gone out
 #   {"action": "buffer_reply", "id": "<engagement id>", "text": "..."}         answer one comment on our own post
 #   {"action": "check_url", "url": "https://atlasschooldesk.github.io/atlas-posts/pub/<name>"}  is a file out?
+#   {"action": "reviews"}                                                      the website's new reviews (Dec 25)
+#   {"action": "review", "id": "<review id>", "st": "shown" | "hidden"}       show or hide one
+#   {"action": "copies"}                                                       where copies of ATLAS's page have run
+# The last three go to ATLAS's own server, which knows this run by GitHub's signed ID token for it (server/ghoidc.js
+# in the ATLAS repository): no key is kept here. Brian's ask.py deletes each of those runs as soon as it has read it.
 name: Relay
 
 on:
@@ -18,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: relay
@@ -65,8 +71,50 @@ jobs:
               except Exception as e:
                   done({'ok': False, 'error': str(e)[:300]})
 
+          if action in ('reviews', 'review', 'copies'):
+              # ATLAS's server checks GitHub's signature on this run's ID token, made for atlasschooldesk.com only.
+              tu, tt = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL'), os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN')
+              if not tu or not tt:
+                  done({'ok': False, 'error': 'No GitHub ID token in this run (permissions: id-token: write).'})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(tu + '&audience=atlasschooldesk.com',
+                                                                     headers={'Authorization': 'bearer ' + tt}), timeout=30) as res:
+                      tok = json.loads(res.read())['value']
+              except Exception as e:
+                  done({'ok': False, 'error': 'GitHub gave no ID token: ' + str(e)[:200]})
+
+              def atlas(path, body=None):
+                  r = urllib.request.Request('https://atlasschooldesk.com' + path, method='POST' if body is not None else 'GET',
+                                             data=json.dumps(body).encode() if body is not None else None,
+                                             headers={'X-Relay-Token': tok, 'User-Agent': 'atlas-relay/1', 'Content-Type': 'application/json'})
+                  try:
+                      with urllib.request.urlopen(r, timeout=30) as res:
+                          return res.status, json.loads(res.read() or b'null')
+                  except urllib.error.HTTPError as e:
+                      try:
+                          return e.code, json.loads(e.read() or b'null')
+                      except Exception:
+                          return e.code, None
+                  except Exception as e:
+                      return 0, {'error': str(e)[:200]}
+
+              if action == 'reviews':
+                  st, j = atlas('/api/review?all=1')
+                  rs = (j or {}).get('reviews') or []
+                  counts = {k: sum(1 for x in rs if x.get('st') == k) for k in ('new', 'shown', 'hidden')}
+                  new = [{k: x.get(k) for k in ('id', 'stars', 'text', 'name', 'who', 'at')} for x in rs if x.get('st') == 'new']
+                  done({'ok': st == 200, 'status': st, 'counts': counts, 'new': new})
+              if action == 'review':
+                  rid, to = str(req.get('id') or ''), str(req.get('st') or '')
+                  if not re.fullmatch(r'[a-z0-9]{6,24}', rid) or to not in ('shown', 'hidden'):
+                      done({'ok': False, 'error': 'review needs the review id and st: shown or hidden.'})
+                  st, j = atlas('/api/review', {'id': rid, 'st': to})
+                  done({'ok': st == 200 and bool((j or {}).get('ok')), 'status': st, 'answer': j})
+              st, j = atlas('/api/copy')
+              done({'ok': st == 200, 'status': st, 'copies': j})
+
           if action not in ('buffer', 'buffer_post', 'buffer_unbook', 'buffer_reply'):
-              done({'ok': False, 'error': 'Unknown action. This relay does buffer, buffer_post, buffer_unbook, buffer_reply and check_url.'})
+              done({'ok': False, 'error': 'Unknown action. This relay does buffer, buffer_post, buffer_unbook, buffer_reply, check_url, reviews, review and copies.'})
           bk = os.environ.get('BUFFER_KEY', '').strip()
           if not bk:
               done({'ok': False, 'error': 'The BUFFER_KEY secret is not set in this repository yet.'})
